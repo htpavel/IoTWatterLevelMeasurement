@@ -1,84 +1,90 @@
-// Tower Kit documentation https://tower.hardwario.com/
-// SDK API description https://sdk.hardwario.com/
-// Forum https://forum.hardwario.com/
-
 #include <application.h>
 
-// LED instance
+// Správný ADC kanál pro svorkovnici A (GPIO P4) na Sensor Modulu
+#define SENSOR_ADC_CHANNEL TWR_ADC_CHANNEL_A4
+#define SENSOR_MAX_DEPTH_METERS 3.0f 
+
+// ID naší jediné úlohy
+twr_scheduler_task_id_t task_id;
 twr_led_t led;
 
-// Button instance
-twr_button_t button;
+// Stavy našeho automatu
+typedef enum {
+    STATE_PREPARE = 0,
+    STATE_MEASURE = 1
+} state_t;
 
-// Thermometer instance
-twr_tmp112_t tmp112;
-uint16_t button_click_count = 0;
+state_t current_state = STATE_PREPARE;
 
-// Button event callback
-void button_event_handler(twr_button_t *self, twr_button_event_t event, void *event_param)
+void level_measure_task(void *param)
 {
-    // Log button event
-    twr_log_info("APP: Button event: %i", event);
+    (void) param;
 
-    // Check event source
-    if (event == TWR_BUTTON_EVENT_CLICK)
+    if (current_state == STATE_PREPARE)
     {
-        // Toggle LED pin state
-        twr_led_set_mode(&led, TWR_LED_MODE_TOGGLE);
+        // --- 1. FÁZE: Zapnutí senzoru ---
+        twr_module_sensor_init();
+        twr_module_sensor_set_mode(TWR_MODULE_SENSOR_CHANNEL_A, TWR_MODULE_SENSOR_MODE_INPUT);
+        
+        current_state = STATE_MEASURE;
+        
+        // Probuzení za 500 ms pro stabilizaci sondy
+        twr_scheduler_plan_current_relative(500);
+    }
+    else if (current_state == STATE_MEASURE)
+    {
+        // --- 2. FÁZE: Samotné měření ---
+        uint16_t adc_value;
+        twr_adc_init();
 
-         // Publish message on radio
-        button_click_count++;
-        twr_radio_pub_push_button(&button_click_count);
+        // 1. REÁLNÉ MĚŘENÍ HLADINY VODY
+        if (twr_adc_get_value(SENSOR_ADC_CHANNEL, &adc_value))
+        {
+            float voltage = ((float)adc_value / 4095.0f) * 3.0f;
+            float water_level = (voltage / 3.0f) * SENSOR_MAX_DEPTH_METERS;
+            if (water_level < 0.0f) water_level = 0.0f;
+
+            twr_led_pulse(&led, 100);
+            twr_radio_pub_float("water-level/meters", &water_level);
+        }
+
+        // 2. REÁLNÉ MĚŘENÍ BATERIE (Přes doporučený kanál TWR_ADC_CHANNEL_A6)
+        uint16_t vref_raw;
+        
+        // Inicializace a ustálení převodníku
+        twr_adc_get_value(TWR_ADC_CHANNEL_A6, &vref_raw); // První měření na probuzení
+        
+        if (twr_adc_get_value(TWR_ADC_CHANNEL_A6, &vref_raw) && vref_raw > 0)
+        {
+            // Přepočet napájecího napětí (VCC) ze vnitřní reference procesoru
+            float battery_voltage = (1.20f * 4095.0f) / (float)vref_raw;
+
+            // Logická pojistka pro rozsah 2x AAA baterií (cca 2.0V až 3.2V)
+            if (battery_voltage > 1.5f && battery_voltage < 3.5f)
+            {
+                twr_radio_pub_float("battery/voltage", &battery_voltage);
+            }
+        }
+
+        // Vypneme napájení senzoru na Sensor Modulu
+        twr_module_sensor_set_mode(TWR_MODULE_SENSOR_CHANNEL_A, TWR_MODULE_SENSOR_MODE_INPUT); 
+        
+        current_state = STATE_PREPARE;
+
+        // Opakování celé smyčky za 5 sekund
+        twr_scheduler_plan_current_relative(5000);
     }
 }
 
-void tmp112_event_handler(twr_tmp112_t *self, twr_tmp112_event_t event, void *event_param)
-{
-    if (event == TWR_TMP112_EVENT_UPDATE)
-    {
-        float celsius;
-        // Read temperature
-        twr_tmp112_get_temperature_celsius(self, &celsius);
-
-        twr_log_debug("APP: temperature: %.2f °C", celsius);
-
-        twr_radio_pub_temperature(TWR_RADIO_PUB_CHANNEL_R1_I2C0_ADDRESS_ALTERNATE, &celsius);
-    }
-}
-
-// Application initialization function which is called once after boot
 void application_init(void)
 {
-    // Initialize logging
-    twr_log_init(TWR_LOG_LEVEL_DUMP, TWR_LOG_TIMESTAMP_ABS);
-
-    // Initialize LED
-    twr_led_init(&led, TWR_GPIO_LED, false, 0);
-    twr_led_pulse(&led, 2000);
-
-    // Initialize button
-    twr_button_init(&button, TWR_GPIO_BUTTON, TWR_GPIO_PULL_DOWN, 0);
-    twr_button_set_event_handler(&button, button_event_handler, NULL);
-
-    // Initialize thermometer on core module
-    twr_tmp112_init(&tmp112, TWR_I2C_I2C0, 0x49);
-    twr_tmp112_set_event_handler(&tmp112, tmp112_event_handler, NULL);
-    twr_tmp112_set_update_interval(&tmp112, 10000);
-
-    // Initialize radio
+    // Inicializace LED
+    twr_led_init(&led, TWR_GPIO_LED, false, false);
+    
+    // Inicializace rádia v úsporném režimu
     twr_radio_init(TWR_RADIO_MODE_NODE_SLEEPING);
-    // Send radio pairing request
-    twr_radio_pairing_request("skeleton", FW_VERSION);
-}
 
-// Application task function (optional) which is called peridically if scheduled
-void application_task(void)
-{
-    static int counter = 0;
-
-    // Log task run and increment counter
-    twr_log_debug("APP: Task run (count: %d)", ++counter);
-
-    // Plan next run of this task in 1000 ms
-    twr_scheduler_plan_current_from_now(1000);
+    // Registrace jedné úlohy (bezpečně a bez zásahu do configu)
+    task_id = twr_scheduler_register(level_measure_task, NULL, 0);
+    twr_scheduler_plan_now(task_id);
 }
