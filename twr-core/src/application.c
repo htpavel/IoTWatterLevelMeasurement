@@ -2,89 +2,73 @@
 
 // Správný ADC kanál pro svorkovnici A (GPIO P4) na Sensor Modulu
 #define SENSOR_ADC_CHANNEL TWR_ADC_CHANNEL_A4
+
+// Tvoje sonda měří maximálně 5 metrů
 #define SENSOR_MAX_DEPTH_METERS 3.0f 
 
-// ID naší jediné úlohy
 twr_scheduler_task_id_t task_id;
 twr_led_t led;
 
-// Stavy našeho automatu
-typedef enum {
-    STATE_PREPARE = 0,
-    STATE_MEASURE = 1
-} state_t;
+// Handler, který zpracuje přesné napětí z Battery Modulu (spustí se 2x denně)
+void battery_event_handler(twr_module_battery_event_t event, void *event_param)
+{
+    (void) event_param;
 
-state_t current_state = STATE_PREPARE;
+    if (event == TWR_MODULE_BATTERY_EVENT_UPDATE)
+    {
+        float voltage;
+        if (twr_module_battery_get_voltage(&voltage))
+        {
+            twr_radio_pub_float("battery/voltage", &voltage);
+        }
+    }
+}
 
+// Hlavní úloha pro měření hladiny vody
 void level_measure_task(void *param)
 {
     (void) param;
 
-    if (current_state == STATE_PREPARE)
+    uint16_t adc_value;
+
+    // !!! KLÍČOVÁ ZMĚNA: Před každým měřením pin explicitně inicializujeme !!!
+    twr_adc_init();
+
+    // Přímé měření analogové hodnoty (0 až 4095) na svorce A
+    if (twr_adc_get_value(SENSOR_ADC_CHANNEL, &adc_value))
     {
-        // --- 1. FÁZE: Zapnutí senzoru ---
-        twr_module_sensor_init();
-        twr_module_sensor_set_mode(TWR_MODULE_SENSOR_CHANNEL_A, TWR_MODULE_SENSOR_MODE_INPUT);
+        // Převod digitální hodnoty na napětí. Strop procesoru je 3.0 V.
+        float voltage = ((float)adc_value / 4095.0f) * 3.0f;
         
-        current_state = STATE_MEASURE;
+        // Přepočet napětí na metry (při 1.5 V z baterie to bude přesně 2.5 m)
+        float water_level = (voltage / 3.0f) * SENSOR_MAX_DEPTH_METERS;
+        if (water_level < 0.0f) water_level = 0.0f;
+
+        // Bliknutí LED pro vizuální kontrolu, že krabička žije a měří
+        twr_led_pulse(&led, 100);
         
-        // Probuzení za 500 ms pro stabilizaci sondy
-        twr_scheduler_plan_current_relative(500);
+        // Publikuje na MQTT: node/core-incubator/water-level/meters
+        twr_radio_pub_float("water-level/meters", &water_level);
     }
-    else if (current_state == STATE_MEASURE)
-    {
-        // --- 2. FÁZE: Samotné měření ---
-        uint16_t adc_value;
-        twr_adc_init();
 
-        // 1. REÁLNÉ MĚŘENÍ HLADINY VODY
-        if (twr_adc_get_value(SENSOR_ADC_CHANNEL, &adc_value))
-        {
-            float voltage = ((float)adc_value / 4095.0f) * 3.0f;
-            float water_level = (voltage / 3.0f) * SENSOR_MAX_DEPTH_METERS;
-            if (water_level < 0.0f) water_level = 0.0f;
-
-            twr_led_pulse(&led, 100);
-            twr_radio_pub_float("water-level/meters", &water_level);
-        }
-
-        // 2. REÁLNÉ MĚŘENÍ BATERIE (Přes doporučený kanál TWR_ADC_CHANNEL_A6)
-        uint16_t vref_raw;
-        
-        // Inicializace a ustálení převodníku
-        twr_adc_get_value(TWR_ADC_CHANNEL_A6, &vref_raw); // První měření na probuzení
-        
-        if (twr_adc_get_value(TWR_ADC_CHANNEL_A6, &vref_raw) && vref_raw > 0)
-        {
-            // Přepočet napájecího napětí (VCC) ze vnitřní reference procesoru
-            float battery_voltage = (1.20f * 4095.0f) / (float)vref_raw;
-
-            // Logická pojistka pro rozsah 2x AAA baterií (cca 2.0V až 3.2V)
-            if (battery_voltage > 1.5f && battery_voltage < 3.5f)
-            {
-                twr_radio_pub_float("battery/voltage", &battery_voltage);
-            }
-        }
-
-        // Vypneme napájení senzoru na Sensor Modulu
-        twr_module_sensor_set_mode(TWR_MODULE_SENSOR_CHANNEL_A, TWR_MODULE_SENSOR_MODE_INPUT); 
-        
-        current_state = STATE_PREPARE;
-
-        // Opakování celé smyčky za 5 sekund
-        twr_scheduler_plan_current_relative(5000);
-    }
+    // TESTOVACÍ INTERVAL: Měří každých 5 minut
+    twr_scheduler_plan_current_relative(5 * 60 * 1000);
 }
 
 void application_init(void)
 {
-    // Inicializace LED
+    // Inicializace indikační LED na desce
     twr_led_init(&led, TWR_GPIO_LED, false, false);
     
-    // Inicializace rádia v úsporném režimu
+    // Inicializace rádia v úsporném režimu (Node Sleeping)
     twr_radio_init(TWR_RADIO_MODE_NODE_SLEEPING);
 
-    // Registrace jedné úlohy (bezpečně a bez zásahu do configu)
+    // Inicializace Battery Modulu a registrace jeho handleru
+    twr_module_battery_init();
+    twr_module_battery_set_event_handler(battery_event_handler, NULL);
+    twr_module_battery_set_update_interval(12 * 60 * 60 * 1000);
+
+    // Registrace úlohy měření hladiny do plánovače
     task_id = twr_scheduler_register(level_measure_task, NULL, 0);
     twr_scheduler_plan_now(task_id);
 }
