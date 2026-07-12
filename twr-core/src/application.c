@@ -4,7 +4,7 @@
 #define SENSOR_ADC_CHANNEL TWR_ADC_CHANNEL_A4
 
 // Tvoje sonda měří maximálně 5 metrů
-#define SENSOR_MAX_DEPTH_METERS 3.0f 
+#define SENSOR_MAX_DEPTH_METERS 2.0f 
 
 twr_scheduler_task_id_t task_id;
 twr_led_t led;
